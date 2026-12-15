@@ -6,17 +6,28 @@
  * - AWS managed rule groups (IP reputation, common, known bad inputs) by default
  * - Per-IP rate limiting
  * - A single `mode` switch: ship in `count`, review logs for about a week, then set `block`
- * - Optional shared-secret header rule to lock an origin to its CDN
+ * - Optional origin lock, so an origin only serves its CDN: by source IP range, by
+ *   shared-secret header, or both, with exact-path exemptions for direct callers
  * - Attaches to REGIONAL resources; CLOUDFRONT web ACLs are attached on the distribution
  * - Logging on by default, to the central aws-waf-logs- S3 bucket in MediavineMonitoring
  *   (created once with the waf-log-bucket module)
  */
 
 locals {
-  require_header = var.required_header_name != null
+  require_header    = var.required_header_name != null
+  require_source_ip = var.allowed_source_cidrs != null
+  origin_lock_mode  = coalesce(var.origin_lock_mode, var.mode)
+  has_exempt_paths  = length(var.origin_lock_exempt_paths) > 0
+
+  # WAF IP sets hold one address family each.
+  allowed_source_cidrs = {
+    IPV4 = [for c in coalesce(var.allowed_source_cidrs, []) : c if !can(regex(":", c))]
+    IPV6 = [for c in coalesce(var.allowed_source_cidrs, []) : c if can(regex(":", c))]
+  }
 
   priorities = concat(
     local.require_header ? [0] : [],
+    local.require_source_ip ? [var.allowed_source_rule_priority] : [],
     [for r in var.rate_limit_rules : r.priority],
     [for g in var.managed_rule_groups : g.priority],
   )
@@ -25,6 +36,23 @@ locals {
   redacted_headers = distinct([
     for h in concat(var.redacted_headers, local.require_header ? [var.required_header_name] : []) : lower(h)
   ])
+}
+
+# Both families always exist while the lock is on, so the rule keeps the same shape
+# whatever the list holds. An empty set matches nothing.
+resource "aws_wafv2_ip_set" "allowed_source" {
+  for_each = local.require_source_ip ? local.allowed_source_cidrs : {}
+
+  name               = "${var.name}-allowed-${lower(each.key)}"
+  description        = "Source ranges allowed to reach the origin (${each.key})"
+  scope              = var.scope
+  ip_address_version = each.key
+  addresses          = each.value
+  tags               = var.tags
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "aws_wafv2_web_acl" "this" {
@@ -46,31 +74,85 @@ resource "aws_wafv2_web_acl" "this" {
 
       action {
         dynamic "count" {
-          for_each = var.mode == "count" ? [1] : []
+          for_each = local.origin_lock_mode == "count" ? [1] : []
           content {}
         }
         dynamic "block" {
-          for_each = var.mode == "block" ? [1] : []
+          for_each = local.origin_lock_mode == "block" ? [1] : []
           content {}
         }
       }
 
       statement {
-        not_statement {
-          statement {
-            byte_match_statement {
-              positional_constraint = "EXACTLY"
-              search_string         = var.required_header_value
+        dynamic "not_statement" {
+          for_each = local.has_exempt_paths ? [] : [1]
+          content {
+            statement {
+              byte_match_statement {
+                positional_constraint = "EXACTLY"
+                search_string         = var.required_header_value
 
-              field_to_match {
-                single_header {
-                  name = lower(var.required_header_name)
+                field_to_match {
+                  single_header {
+                    name = lower(var.required_header_name)
+                  }
+                }
+
+                text_transformation {
+                  priority = 0
+                  type     = "NONE"
                 }
               }
+            }
+          }
+        }
 
-              text_transformation {
-                priority = 0
-                type     = "NONE"
+        # Header missing or wrong AND the path isn't exempt.
+        dynamic "and_statement" {
+          for_each = local.has_exempt_paths ? [1] : []
+          content {
+            statement {
+              not_statement {
+                statement {
+                  byte_match_statement {
+                    positional_constraint = "EXACTLY"
+                    search_string         = var.required_header_value
+
+                    field_to_match {
+                      single_header {
+                        name = lower(var.required_header_name)
+                      }
+                    }
+
+                    text_transformation {
+                      priority = 0
+                      type     = "NONE"
+                    }
+                  }
+                }
+              }
+            }
+
+            dynamic "statement" {
+              for_each = var.origin_lock_exempt_paths
+              content {
+                not_statement {
+                  statement {
+                    byte_match_statement {
+                      positional_constraint = "EXACTLY"
+                      search_string         = statement.value
+
+                      field_to_match {
+                        uri_path {}
+                      }
+
+                      text_transformation {
+                        priority = 0
+                        type     = "NONE"
+                      }
+                    }
+                  }
+                }
               }
             }
           }
@@ -80,6 +162,79 @@ resource "aws_wafv2_web_acl" "this" {
       visibility_config {
         cloudwatch_metrics_enabled = true
         metric_name                = "${var.name}-require-origin-header"
+        sampled_requests_enabled   = true
+      }
+    }
+  }
+
+  # Source IP lock: anything that didn't come from the allowed ranges.
+  dynamic "rule" {
+    for_each = local.require_source_ip ? [1] : []
+    content {
+      name     = "require-allowed-source-ip"
+      priority = var.allowed_source_rule_priority
+
+      action {
+        dynamic "count" {
+          for_each = local.origin_lock_mode == "count" ? [1] : []
+          content {}
+        }
+        dynamic "block" {
+          for_each = local.origin_lock_mode == "block" ? [1] : []
+          content {}
+        }
+      }
+
+      # In neither IP set AND the path isn't exempt.
+      statement {
+        and_statement {
+          statement {
+            not_statement {
+              statement {
+                ip_set_reference_statement {
+                  arn = aws_wafv2_ip_set.allowed_source["IPV4"].arn
+                }
+              }
+            }
+          }
+          statement {
+            not_statement {
+              statement {
+                ip_set_reference_statement {
+                  arn = aws_wafv2_ip_set.allowed_source["IPV6"].arn
+                }
+              }
+            }
+          }
+
+          dynamic "statement" {
+            for_each = var.origin_lock_exempt_paths
+            content {
+              not_statement {
+                statement {
+                  byte_match_statement {
+                    positional_constraint = "EXACTLY"
+                    search_string         = statement.value
+
+                    field_to_match {
+                      uri_path {}
+                    }
+
+                    text_transformation {
+                      priority = 0
+                      type     = "NONE"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      visibility_config {
+        cloudwatch_metrics_enabled = true
+        metric_name                = "${var.name}-require-allowed-source-ip"
         sampled_requests_enabled   = true
       }
     }
@@ -190,11 +345,15 @@ resource "aws_wafv2_web_acl" "this" {
   lifecycle {
     precondition {
       condition     = length(local.priorities) == length(distinct(local.priorities))
-      error_message = "Rule priorities must be unique across rate_limit_rules, managed_rule_groups and the required header rule (priority 0)."
+      error_message = "Rule priorities must be unique across rate_limit_rules, managed_rule_groups, the required header rule (priority 0) and allowed_source_rule_priority."
     }
     precondition {
       condition     = (var.required_header_name == null) == (var.required_header_value == null)
       error_message = "Set both required_header_name and required_header_value, or neither."
+    }
+    precondition {
+      condition     = !local.has_exempt_paths || local.require_header || local.require_source_ip
+      error_message = "origin_lock_exempt_paths has no effect without allowed_source_cidrs or required_header_name."
     }
     precondition {
       condition     = var.scope == "REGIONAL" || length(var.associated_resource_arns) == 0
