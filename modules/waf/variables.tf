@@ -95,7 +95,7 @@ variable "rate_limit_rules" {
 }
 
 variable "required_header_name" {
-  description = "Optional name of a shared-secret header the CDN adds to origin requests (e.g. x-origin-verify). When set with required_header_value, requests without the exact value are counted or blocked (per var.mode), so the origin only serves traffic that came through the CDN. Runs at priority 0 and is always redacted from logs."
+  description = "Optional name of a shared-secret header the CDN adds to origin requests (e.g. x-origin-verify). When set with required_header_value, requests without the exact value are counted or blocked (per var.origin_lock_mode), except on origin_lock_exempt_paths, so the origin only serves traffic that came through the CDN. Runs at priority 0 and is always redacted from logs."
   type        = string
   default     = null
 }
@@ -105,6 +105,50 @@ variable "required_header_value" {
   type        = string
   default     = null
   sensitive   = true
+}
+
+variable "allowed_source_cidrs" {
+  description = "Optional source IP ranges (IPv4 and IPv6) allowed to reach the origin, normally the CDN's published ranges. Requests from any other source IP are counted or blocked (per var.origin_lock_mode), except on origin_lock_exempt_paths. Null turns the rule off. Must be known at plan time. A CDN's ranges are shared by all its customers, so required_header_name is the stronger lock."
+  type        = list(string)
+  default     = null
+
+  validation {
+    condition     = var.allowed_source_cidrs == null || try(length(var.allowed_source_cidrs) > 0, false)
+    error_message = "allowed_source_cidrs must not be empty: an empty list would match every request. Use null to turn the rule off."
+  }
+
+  validation {
+    condition     = alltrue([for c in coalesce(var.allowed_source_cidrs, []) : can(cidrhost(c, 0)) && !endswith(c, "/0")])
+    error_message = "allowed_source_cidrs must be valid CIDR ranges. WAF doesn't accept /0."
+  }
+}
+
+variable "allowed_source_rule_priority" {
+  description = "Priority of the allowed_source_cidrs rule. Must be unique across the web ACL."
+  type        = number
+  default     = 5
+}
+
+variable "origin_lock_exempt_paths" {
+  description = "URI paths that skip the origin lock (allowed_source_cidrs and required_header_name), for callers that reach the origin directly, such as webhooks and uptime monitors. Exact, case-sensitive match on the path without the query string. Every other rule still applies to them."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for p in var.origin_lock_exempt_paths : startswith(p, "/")])
+    error_message = "origin_lock_exempt_paths must start with /."
+  }
+}
+
+variable "origin_lock_mode" {
+  description = "Action for the origin lock rules (allowed_source_cidrs and required_header_name): count or block. Null uses var.mode."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.origin_lock_mode == null || contains(["count", "block"], coalesce(var.origin_lock_mode, "count"))
+    error_message = "origin_lock_mode must be count, block or null."
+  }
 }
 
 variable "associated_resource_arns" {
